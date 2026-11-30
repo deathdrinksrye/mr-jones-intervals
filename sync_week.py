@@ -119,6 +119,9 @@ def normalize_lower_bounds(text: str) -> str:
 
 def _parse_duration_token(text: str) -> str | None:
     """Extract an Intervals.icu duration token like '5m', '45s', '1m30s' if present."""
+    # Ignore reps x hold cues like 'x 5 x :03'
+    if re.search(r"\bx\s*\d+\s*x\s*:\d{2}\b", text, re.IGNORECASE):
+        return None
     s = normalize_lower_bounds(text)
     # Ignore pause/hold cues like ':02 pause' or ':03 hold'
     s = re.sub(r":\d{2}\s*(?:pause|hold)\b[^,;]*", "", s, flags=re.IGNORECASE)
@@ -144,10 +147,12 @@ def _parse_duration_token(text: str) -> str | None:
     if m:
         return f"{int(m.group(1))}m"
 
-    # Xs / X sec / X seconds
-    m = re.search(r"\b(\d+)\s*(?:seconds|second|sec|s)\b", s, re.IGNORECASE)
+    # Xs / X sec / X seconds (including x30s)
+    m = re.search(r"(?:\b|x)(\d+)\s*(?:seconds|second|sec|s)\b", s, re.IGNORECASE)
     if m:
-        return f"{int(m.group(1))}s"
+        # Ignore 'x 5 x :03' (reps x hold)
+        if not re.search(r"\bx\s*\d+\s*x\s*:\d{2}\b", text, re.IGNORECASE):
+            return f"{int(m.group(1))}s"
 
     return None
 
@@ -166,24 +171,41 @@ def _is_rest_line(line: str) -> bool:
     return bool(re.match(r"^\s*(?:rest|r)\s*:?\s*\d", line, re.IGNORECASE))
 
 
+def _parse_rest_duration(line: str) -> str:
+    dur = _parse_duration_token(line)
+    if dur:
+        return dur
+    m = re.match(r"^\s*(?:rest|r)\s*:?\s*(\d+)\b", line, re.IGNORECASE)
+    if m:
+        secs = int(m.group(1))
+        if secs >= 60 and secs % 60 == 0:
+            return f"{secs // 60}m"
+        if secs >= 60:
+            return f"{secs // 60}m{secs % 60}s"
+        return f"{secs}s"
+    return "1m"
+
+
 def _is_rounds_header(line: str) -> int | None:
-    """Match '2-3 rounds', '4-5 rounds', '2-3 x', '3 rounds' -> lower-bound int."""
+    """Match '2-3 rounds', '4-5 rounds', '2-3 x', '3 rounds', or bare '1-2' -> lower-bound int."""
     s = normalize_lower_bounds(line)
-    m = re.match(r"^\s*(\d+)\s*(?:rounds|round|x)\s*$", s, re.IGNORECASE)
+    m = re.match(r"^\s*(\d+)\s*(?:rounds|round|x)?\s*$", s, re.IGNORECASE)
     if m:
         return int(m.group(1))
     return None
 
 
 def _is_amrap_header(lines: list[str]) -> tuple[str, list[str]] | None:
-    """Detect AMRAP circuit like '20 min\\nDB Curl x 15...' or '20 minutes\\nRow 500 m...'."""
+    """Detect AMRAP/timed circuit like '20 min\\nDB Curl x 15...' or '15 min\\n1a: Monster walks...'."""
     if not lines:
         return None
     first = normalize_lower_bounds(lines[0])
     m = re.match(r"^\s*(\d+)\s*(?:minutes|minute|min)\s*$", first, re.IGNORECASE)
     if m and len(lines) > 1:
-        dur = f"{int(m.group(1))}m"
-        return dur, lines[1:]
+        # If there are multiple exercises (or explicit circuit), emit a single timed circuit step
+        if len(lines) >= 3 or re.match(r"^\s*\d+[a-zA-Z]\s*:", lines[1]) or re.match(r"^\s*:\d{2}\s+on\b", lines[1], re.IGNORECASE):
+            dur = f"{int(m.group(1))}m"
+            return dur, lines[1:]
     return None
 
 
@@ -207,6 +229,10 @@ def _is_modifier_only(line: str) -> bool:
         "lats/",
         "upper back",
         "ankles/",
+        "fwd/bk/",
+        "+ bridge",
+        "betweeen ea round",
+        "between ea round",
     )
     if any(low.startswith(p) for p in modifier_prefixes):
         return True
@@ -255,8 +281,12 @@ def _merge_continuation_lines(lines: list[str]) -> list[str]:
             i += 1
             continue
 
-        # Lines starting with 'x ...' or ':02 pause' belong to the previous exercise
-        if re.match(r"^\s*x\s*\S", line, re.IGNORECASE) or re.match(r"^\s*:\d{2}", line):
+        # Lines starting with 'x ...', '<N> x ...', or ':02 ...' belong to the previous exercise
+        if (
+            re.match(r"^\s*x\s*\S", line, re.IGNORECASE)
+            or re.match(r"^\s*\d+\s*x\s*\S", line, re.IGNORECASE)
+            or re.match(r"^\s*:\d{2}", line)
+        ):
             merged[-1] = f"{merged[-1]} {line}"
         elif _is_modifier_only(line) and not _is_rest_line(line):
             merged[-1] = f"{merged[-1]} ({line})"
@@ -282,18 +312,16 @@ def _format_step_line(label: str, duration: str | None = None, intensity: str | 
 
 
 def _detect_sets_count(lines: list[str]) -> int | None:
-    """Detect '<N> x <reps>' at start of a line or after an exercise prefix (e.g. '4 x 15/12/10/8', 'C: Cable OH Tricep ext 3 x 12')."""
-    for line in lines[:2]:
+    """Detect '<N> x <reps>' or '<N>sets x <reps>' at start of a line or after an exercise prefix."""
+    for line in lines[:4]:
         s = normalize_lower_bounds(line)
         if _is_rest_line(s):
             continue
-        # Match '4 x 15/12/10/8' at start of line
-        m = re.match(r"^\s*(\d+)\s*x\s*[0-9/]+", s, re.IGNORECASE)
+        m = re.match(r"^\s*(\d+)\s*(?:sets?)?\s*x\s*[0-9/]+", s, re.IGNORECASE)
         if m:
             return int(m.group(1))
-        # Match 'C: ... 3 x 12' when line has an exercise prefix (A:, B:, C:, etc.)
         if re.match(r"^\s*[A-Za-z]\d?\s*:", s):
-            m2 = re.search(r"\b(\d+)\s*x\s*[0-9/]+", s, re.IGNORECASE)
+            m2 = re.search(r"\b(\d+)\s*(?:sets?)?\s*x\s*[0-9/]+", s, re.IGNORECASE)
             if m2:
                 return int(m2.group(1))
     return None
@@ -319,7 +347,7 @@ def _convert_block(lines: list[str], default_intensity: str | None = None, allow
         count = 0
         for line in body_lines:
             if _is_rest_line(line):
-                dur = _parse_duration_token(line) or "1m"
+                dur = _parse_rest_duration(line)
                 dsl.append(f"- Rest {dur} intensity=rest")
                 count += 1
             else:
@@ -328,17 +356,33 @@ def _convert_block(lines: list[str], default_intensity: str | None = None, allow
                 count += 1
         return dsl, count * rounds
 
-    # Check for 'Exercise\n4 x 15/12/10/8\n...\nRest 2:00' pattern on raw lines before merging
+    # Check for 'Exercise\n4 x 15/12/10/8\n...\nRest 2:00' or superset 'A1: ...\n3 x 10\nA2: ...'
     n_sets = _detect_sets_count(lines)
     merged = _merge_continuation_lines(lines)
     if n_sets is not None and n_sets > 1:
+        labeled_exercises = [l for l in merged if re.match(r"^\s*[A-Za-z]\d+\s*:", l)]
+        if len(labeled_exercises) > 1:
+            # Superset (e.g. A1 + A2): keep each exercise as its own step inside n_sets x
+            dsl = [f"{n_sets}x"]
+            per_set_steps = 0
+            for line in merged:
+                if _is_rest_line(line):
+                    dur = _parse_rest_duration(line)
+                    dsl.append(f"- Rest {dur} intensity=rest")
+                    per_set_steps += 1
+                else:
+                    dur = _parse_duration_token(line)
+                    dsl.append(_format_step_line(line, duration=dur, intensity=default_intensity))
+                    per_set_steps += 1
+            return dsl, per_set_steps * n_sets
+
         work_parts = [l for l in merged if not _is_rest_line(l)]
         rest_parts = [l for l in merged if _is_rest_line(l)]
         work_label = " ".join(work_parts)
         dsl = [f"{n_sets}x", _format_step_line(work_label, duration=None, intensity=default_intensity)]
         per_set_steps = 1
         for r_line in rest_parts:
-            dur = _parse_duration_token(r_line) or "1m"
+            dur = _parse_rest_duration(r_line)
             dsl.append(f"- Rest {dur} intensity=rest")
             per_set_steps += 1
         return dsl, per_set_steps * n_sets
@@ -348,7 +392,7 @@ def _convert_block(lines: list[str], default_intensity: str | None = None, allow
     count = 0
     for line in merged:
         if _is_rest_line(line):
-            dur = _parse_duration_token(line) or "1m"
+            dur = _parse_rest_duration(line)
             dsl.append(f"- Rest {dur} intensity=rest")
             count += 1
         else:
@@ -364,7 +408,7 @@ def build_workout_dsl(warmup_raw: str, workout_raw: str, cooldown_raw: str) -> t
     total_steps = 0
 
     section_specs = [
-        ("Warmup", warmup_raw, None, False),
+        ("Warmup", warmup_raw, None, True),
         ("Main Set", workout_raw, None, True),
         ("Cooldown", cooldown_raw, None, False),
     ]
