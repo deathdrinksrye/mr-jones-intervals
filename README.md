@@ -1,12 +1,15 @@
 # mr-jones-intervals
 
-Export training weeks from the **Mr Jones 2** Google Sheet, convert `Warm up` / `Workout` / `Down Regulate` into Intervals.icu `WeightTraining` DSL, push workouts to Intervals.icu, and validate the generated Garmin `.fit` files.
+Export training weeks from the **Mr Jones 2** Google Sheet (`1cWti12raoJ_UBNZs6NDj-fhQ5ap8w96K3Kp35BqvVUY`), convert `Warm up` / `Workout` / `Down Regulate` into Intervals.icu `WeightTraining` DSL, push workouts to Intervals.icu, and validate the generated Garmin `.fit` files.
 
-## Setup
+## Setup (Fresh VM)
 
 ```bash
 pip install -r requirements.txt
+ln -sf "$(pwd)/sync_week.py" /home/antigravity/sync_week.py
 ```
+
+The agent skill definition is also versioned at `skills/mr-jones-to-intervals/SKILL.md` (can be copied to `~/.gemini/skills/mr-jones-to-intervals/SKILL.md` if needed).
 
 Set your Intervals.icu credentials when pushing:
 
